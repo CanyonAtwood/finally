@@ -4,14 +4,43 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from massive import RESTClient
-from massive.rest.models import SnapshotMarketType
+from massive.rest.models import SnapshotMarketType, TickerSnapshot
 
 from .cache import PriceCache
 from .interface import MarketDataSource
 
 logger = logging.getLogger(__name__)
+
+NS_PER_SECOND = 1_000_000_000
+MS_PER_SECOND = 1_000
+
+
+def _extract_price(snap: TickerSnapshot) -> tuple[float, float] | None:
+    """Return (price, unix_seconds) from a snapshot, or None if it has no usable price.
+
+    Prefers the last trade. Falls back to the day bar, then the minute bar, because
+    lastTrade is only present on plans that include trade data.
+
+    Units: last_trade.sip_timestamp and snapshot.updated are Unix NANOSECONDS;
+    min.timestamp is Unix MILLISECONDS.
+    """
+    lt = snap.last_trade
+    if lt is not None and lt.price:
+        ts_ns = lt.sip_timestamp or snap.updated
+        return lt.price, (ts_ns / NS_PER_SECOND) if ts_ns else time.time()
+
+    if snap.day is not None and snap.day.close:
+        ts_ns = snap.updated
+        return snap.day.close, (ts_ns / NS_PER_SECOND) if ts_ns else time.time()
+
+    if snap.min is not None and snap.min.close:
+        ts_ms = snap.min.timestamp
+        return snap.min.close, (ts_ms / MS_PER_SECOND) if ts_ms else time.time()
+
+    return None
 
 
 class MassiveDataSource(MarketDataSource):
@@ -98,21 +127,23 @@ class MassiveDataSource(MarketDataSource):
             processed = 0
             for snap in snapshots:
                 try:
-                    price = snap.last_trade.price
-                    # Massive timestamps are Unix milliseconds → convert to seconds
-                    timestamp = snap.last_trade.timestamp / 1000.0
-                    self._cache.update(
-                        ticker=snap.ticker,
-                        price=price,
-                        timestamp=timestamp,
-                    )
-                    processed += 1
+                    extracted = _extract_price(snap)
                 except (AttributeError, TypeError) as e:
+                    extracted = None
                     logger.warning(
                         "Skipping snapshot for %s: %s",
                         getattr(snap, "ticker", "???"),
                         e,
                     )
+                if extracted is None or not snap.ticker:
+                    logger.warning(
+                        "Skipping snapshot for %s: no usable price",
+                        getattr(snap, "ticker", "???"),
+                    )
+                    continue
+                price, timestamp = extracted
+                self._cache.update(ticker=snap.ticker, price=price, timestamp=timestamp)
+                processed += 1
             logger.debug("Massive poll: updated %d/%d tickers", processed, len(self._tickers))
 
         except Exception as e:
@@ -120,7 +151,7 @@ class MassiveDataSource(MarketDataSource):
             # Don't re-raise — the loop will retry on the next interval.
             # Common failures: 401 (bad key), 429 (rate limit), network errors.
 
-    def _fetch_snapshots(self) -> list:
+    def _fetch_snapshots(self) -> list[TickerSnapshot]:
         """Synchronous call to the Massive REST API. Runs in a thread."""
         return self._client.get_snapshot_all(
             market_type=SnapshotMarketType.STOCKS,
